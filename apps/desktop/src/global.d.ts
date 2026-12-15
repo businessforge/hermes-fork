@@ -11,10 +11,13 @@ import type { MachineProfile } from '../electron/machine-profile'
 import type { HermesNotification } from '../electron/notification-types'
 import type { KeepAwakeMode } from '../electron/power-save'
 import type { PresenceSnapshot } from '../electron/presence'
+import type { QuickEntryWindowCaptureResult, QuickEntryWindowList } from '../electron/quick-entry-window-picker'
 import type { UpdateHoldWire } from '../electron/update-hold-types'
 import type { UpdateRunReport } from '../electron/updater/update-metrics'
+import type { UserDeviceBridge } from '../electron/user-device/bridge-types'
 import type { WindowSizeMode } from '../electron/window-size-types'
 
+import type { DesktopSyncReceipt } from './lib/sync-receipt'
 import type { UiPreferencesBridge } from './lib/ui-preferences/sync'
 import type { WakeIndicatorState } from './lib/wake-indicator'
 import type {
@@ -87,7 +90,7 @@ declare global {
       // Credential-free routes across the union connection registry. The
       // optional profile list is used only by the single-local v1 fallback;
       // endpoint and auth material never crosses the IPC boundary.
-      getProfileRoutes: (profiles: string[]) => Promise<DesktopPluginProfileRoute[]>
+      getProfileRoutes: (profiles: string[], connectionId?: string) => Promise<DesktopPluginProfileRoute[]>
       // Loopback origin serving the YouTube player wrapper (packaged file:// renderer).
       getEmbedHostOrigin?: () => Promise<string>
       // Reconnect-after-wake recovery: liveness-probe the cached PRIMARY backend
@@ -96,7 +99,7 @@ declare global {
       // re-dialing a dead remote forever. No-op for local backends (they
       // self-heal via the child 'exit' handler). `rebuilt` is true when a stale
       // remote cache was dropped.
-      revalidateConnection: () => Promise<{ ok: boolean; rebuilt: boolean }>
+      revalidateConnection: (opts?: { connectionId?: null | string; force?: boolean; primary?: boolean }) => Promise<{ ok: boolean; rebuilt: boolean }>
       getGatewayWsUrl: (
         profile?: null | string,
         options?: { signal?: AbortSignal; wake?: boolean }
@@ -141,8 +144,9 @@ declare global {
       // reply). Resolves true for the first window to claim a key, false for
       // peers — so N open windows don't all fire the same cue.
       claimAmbientCue: (key: string) => Promise<boolean>
-      // Renderer-drawn min/max/close for WSLg (`custom` true there only), sent
-      // over hermes:window-control; Electron/OS chrome owns them elsewhere.
+      // Renderer-drawn min/max/close (Windows, Linux and WSLg; `custom` is true there and
+      // false on macOS, which keeps its native traffic lights), sent over
+      // hermes:window-control.
       windowControls: {
         custom: boolean
         minimize: () => void
@@ -220,6 +224,11 @@ declare global {
         ackSubmit: (correlationId: string, result: QuickEntrySubmitResult) => void
         // Quick window → main: hide without sending (Escape / blur).
         dismiss: () => void
+        // Quick window only: other apps' windows by name, a capture of the one
+        // picked (owner-bound, single-use), and dropping a removed capture.
+        listWindows: () => Promise<QuickEntryWindowList>
+        captureWindow: (choiceId: string) => Promise<QuickEntryWindowCaptureResult>
+        releaseWindow: (attachmentId: string) => Promise<void>
         // Primary renderer → main → quick window: gateway connection state +
         // the recent-session options. Main caches the latest push and replays
         // it to a quick window spawned later.
@@ -452,6 +461,8 @@ declare global {
       getStagedFileForAttach?: (path: string) => HermesStagedUpload | undefined
       /** Browser-picked display name; never replaces the host path or source identity. */
       getStagedFileDisplayName?: (path: string) => string | undefined
+      /** Webapp: MIME of an audio/video clip already staged on the server (/api/chat/media-upload). */
+      getStagedMediaMime?: (path: string) => string | undefined
       normalizePreviewTarget: (target: string, baseDir?: string) => Promise<HermesPreviewTarget | null>
       /** Resolves to `HermesReadFileErrorResult` when the watched file was
        *  already gone at call time (a restored tab probing a deleted path) —
@@ -595,7 +606,12 @@ declare global {
       /** The same refresh, also naming each package whose desktop half it refused and why. */
       reconcileDesktopPluginsReport?: () => Promise<{
         published: string[]
-        refused: { name: string; reason: string }[]
+        refused: { name: string; profile?: string; reason: string }[]
+      }>
+      /** Make the app's copy of package `name` the desktop half from `profile`'s installed package. */
+      adoptDesktopHalf?: (payload: { name: string; profile: string }) => Promise<{
+        published: string[]
+        refused: { name: string; profile?: string; reason: string }[]
       }>
       /** LOCAL `<HERMES_HOME>/logs` of `profile` (default: the active Desktop
        *  profile) — error card "Open Logs". */
@@ -629,7 +645,7 @@ declare global {
         worktreeList: (repoPath: string) => Promise<HermesGitWorktree[]>
         worktreeAdd: (
           repoPath: string,
-          options?: { name?: string; branch?: string; base?: string; existingBranch?: string }
+          options?: HermesWorktreeAddOptions
         ) => Promise<{ path: string; branch: string; repoRoot: string }>
         worktreeRemove: (
           repoPath: string,
@@ -683,6 +699,7 @@ declare global {
           options?: { maxDepth?: number; enabled?: boolean; excludePaths?: string[] }
         ) => Promise<{ root: string; label: string }[]>
       }
+      userDevice?: UserDeviceBridge
       terminal: {
         attach: (id: string) => Promise<boolean>
         /** Best-effort current working directory of the live PTY child (POSIX
@@ -732,7 +749,7 @@ declare global {
         } | null
       ) => void
       onClosePreviewRequested?: (callback: () => void) => () => void
-      onPreviewNav?: (callback: (command: 'back' | 'forward' | 'reload') => void) => () => void
+      onPreviewNav?: (callback: (command: 'back' | 'forward' | 'reload') => boolean | void) => () => void
       onOpenFolderRequested?: (callback: () => void) => () => void
       onOpenUpdatesRequested?: (callback: () => void) => () => void
       onDeepLink?: (
@@ -763,6 +780,9 @@ declare global {
         insecure?: boolean
         /** The commit that was inspected; an install of this source is held to it. */
         sha?: string
+        /** The agent manifest's `capabilities:` ids as written, `[]` when it declares none (Electron's probe);
+         *  which of them the host supports is the host's disclosure (`capabilities`). Absent when unknown. */
+        declaredCapabilities?: string[]
         /** The backend read the catalog entry at its pin (`inspectAgentPlugin`); never set by Electron's probe. */
         catalogPin?: boolean
         /** Inspection itself is missing here (not a failed read): Retry cannot help. */
@@ -842,7 +862,7 @@ declare global {
         check: (opts?: { force?: boolean }) => Promise<DesktopUpdateStatus>
         apply: (opts?: DesktopUpdateApplyOptions) => Promise<DesktopUpdateApplyResult>
         /** Persist this source install's update channel and return the fresh check. */
-        setChannel?: (name: 'main' | 'stable') => Promise<DesktopUpdateStatus>
+        setChannel?: (name: 'stable' | 'canary' | 'main') => Promise<DesktopUpdateStatus>
         getPrestage?: () => Promise<DesktopUpdatePrestagePreference>
         setPrestage?: (enabled: boolean) => Promise<DesktopUpdatePrestagePreference>
         onStatus?: (callback: (patch: DesktopUpdateStatusPatch) => void) => () => void
@@ -931,9 +951,10 @@ export interface HermesTerminalSession {
   cwd: string
   id: string
   shell: string
-  /** No shell was started: the tab's gateway was removed (`missing`) or has
-   *  no shell transport (`no-shell`). */
-  unavailable?: 'missing' | 'no-shell'
+  /** No shell was started: the tab's gateway was removed (`missing`), has no
+   *  shell transport (`no-shell`), or runs a Hermes that predates remote host
+   *  terminals (`too-old`). */
+  unavailable?: 'missing' | 'no-shell' | 'too-old' | 'unresolved'
   /** Server-owned process and replay; do not restore renderer scrollback. */
   persistent?: boolean
 }
@@ -941,36 +962,6 @@ export interface HermesTerminalSession {
 export interface HermesTerminalExit {
   code: number | null
   signal: string | null
-}
-
-/** The pm receipt shape (pm/receipt.py schema 1) — one machine-readable
- *  surface for venv rebuilds, plugin bisects, and update checks. Fields
- *  are optional-typed: older/newer receipts may lack sections; readers
- *  must degrade gracefully (the derive-* module does). */
-export interface DesktopSyncReceipt {
-  schema?: number
-  kind?: string
-  outcome?: string
-  exit_code?: number
-  started_at?: string
-  finished_at?: string
-  steps?: Array<{ name: string; ok: boolean; detail?: string; at?: string }>
-  venv_rebuild?: { ok: boolean; reason?: string } | null
-  pm_sync_outcome?: string
-  pm_steps?: DesktopSyncReceipt['steps']
-  pm_venv_rebuild?: DesktopSyncReceipt['venv_rebuild']
-  pm_plugin_bisect?: DesktopSyncReceipt['plugin_bisect']
-  plugin_bisect?: Array<{ plugin: string; action: string; reason: string }>
-  plugin_checks?: Array<{
-    name: string
-    class?: string
-    current?: string | null
-    latest?: string | null
-    update_available?: boolean | null
-    needs_fixing?: string | null
-    reason?: string
-  }>
-  feature_list?: string[] | null
 }
 
 export interface DesktopVersionInfo {
@@ -1254,6 +1245,8 @@ export interface HermesConnection {
   remoteIdentity?: string
   remoteKind?: 'cloud' | 'ssh' | 'url'
   remoteHermesVersion?: string
+  // An SSH connection's configured destination; `port` is absent for 22.
+  ssh?: { port?: null | number }
   nativeChrome?: { start: number; top: number; end: number }
   nativeOverlayWidth: number
   source?: 'env' | 'local' | 'settings'
@@ -1913,6 +1906,16 @@ export interface HermesPreviewWatchOptions {
 export interface HermesPreviewWatch {
   id: string
   path: string
+}
+
+// What the "Start work" flow asks `git worktree add` for.
+export interface HermesWorktreeAddOptions {
+  name?: string
+  branch?: string
+  base?: string
+  existingBranch?: string
+  /** Skip the free-disk-space check: the user chose "Create anyway". */
+  ignoreDiskSpace?: boolean
 }
 
 // A real git worktree as reported by `git worktree list` (source of truth for

@@ -22,12 +22,12 @@ import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 
 import { useGatewayRequest } from '@/app/gateway/hooks/use-gateway-request'
 import { useModelControls } from '@/app/session/hooks/use-model-controls'
-import { blobToDataUrl } from '@/app/session/hooks/use-prompt-actions/utils'
 import { probeStoredSession, resolveStoredSession } from '@/app/session/hooks/use-session-actions/utils'
 import { ModelMenuPanel } from '@/app/shell/model-menu-panel'
 import { ReasoningMenuPanel } from '@/app/shell/reasoning-menu-panel'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { CenteredThreadSpinner } from '@/components/assistant-ui/thread/status'
+import { useDelayedLoading } from '@/components/assistant-ui/thread/use-delayed-loading'
 import { BotChatTabLead, botChatTabMenuItems, useCanonicalBotChatSession } from '@/components/chat-agent-tab'
 import { findGroupOfPane } from '@/components/pane-shell/tree/model'
 import type { TabActionsMenu, TabActionsMenuProps } from '@/components/pane-shell/tree/renderer/track-model'
@@ -40,11 +40,9 @@ import {
 import { type MenuKit } from '@/components/ui/actions-menu'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
-import { type ResolvedOwner, transcribeAudio } from '@/hermes'
-import { useI18n } from '@/i18n'
+import { runtimeTranslations, useI18n } from '@/i18n'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
-import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import { createComposerAttachmentScope, draftTitleFor, takeSessionDraft } from '@/store/composer'
 import { $gatewaySwitching } from '@/store/gateway-switch'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
@@ -58,6 +56,7 @@ import {
   $messagingSessions,
   $selectedStoredSessionId,
   $sessions,
+  $unlistedSessionOwnerRows,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
   sessionPinId
@@ -76,11 +75,12 @@ import {
   type SessionTile,
   sessionTileDelegate
 } from '@/store/session-states'
-import { usePortalShell } from '@/store/shell-variant'
+import { $portalShell, usePortalShell } from '@/store/shell-variant'
 import type { SessionInfo } from '@/types/hermes'
 
 import type { SessionDragPayload } from './composer/inline-refs'
 import { type ComposerScope, ComposerScopeProvider } from './composer/scope'
+import { transcribeVoiceClip } from './composer/transcribe-voice-clip'
 import { useComposerActions } from './hooks/use-composer-actions'
 import { paneMirror } from './pane-mirror'
 import { SessionDraftTitle } from './session-draft-title'
@@ -233,20 +233,6 @@ function buildTileView(storedSessionId: string): SessionView {
 // Module-level constants so these ChatView props are referentially stable —
 // transcription needs no per-tile state.
 const noop = () => undefined
-
-const tileTranscribeAudio = async (audio: Blob, owner?: ResolvedOwner) => {
-  // Client-direct first (profile's own STT provider, no gateway audio hop);
-  // relay when the provider is not client-callable. Same ladder as the main
-  // composer's transcribeVoiceAudio. `owner` is the recording's owner — the
-  // tile's (connection, profile), resolved when its mic opened.
-  const direct = await transcribeAudioClientDirect(audio, owner)
-
-  if (direct !== null) {
-    return direct
-  }
-
-  return (await transcribeAudio(await blobToDataUrl(audio), audio.type, owner)).transcript
-}
 
 /** Toggle pin for a tile's session, keyed on the durable lineage-root id —
  *  the same identity rule as the tab menu (`useTileMenuRow`) and the primary
@@ -458,7 +444,7 @@ function TileChat({
           onSubmit={actions.submitText}
           onThreadMessagesChange={actions.handleThreadMessagesChange}
           onToggleSelectedPin={onToggleTilePin}
-          onTranscribeAudio={tileTranscribeAudio}
+          onTranscribeAudio={transcribeVoiceClip}
           reasoningMenuContent={reasoningMenuContent}
           requestModelOptionsForOwner={requestTileGateway}
         />
@@ -478,6 +464,9 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
   const delegateRevision = useStore($sessionTileDelegateRevision)
   const resumingRef = useRef(false)
   const view = useMemo(() => buildTileView(storedSessionId), [storedSessionId])
+  // Same quiet window as the primary thread: a warm tile resume usually lands
+  // before the timer, so it never flashes the loader (HADESK-620).
+  const showSessionSpinner = useDelayedLoading(!runtimeId)
 
   const storedSessionStillExists = useCallback(
     () => $sessions.get().some(s => sessionMatchesStoredId(s, storedSessionId)),
@@ -621,12 +610,9 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
 
   if (!runtimeId) {
     // The SAME session loader the primary thread shows (Thread's
-    // loading === 'session' branch) — one loading language everywhere.
-    return (
-      <div className="relative h-full">
-        <CenteredThreadSpinner />
-      </div>
-    )
+    // loading === 'session' branch) — one loading language everywhere, after
+    // the same quiet window.
+    return <div className="relative h-full">{showSessionSpinner && <CenteredThreadSpinner />}</div>
   }
 
   return <TileChat runtimeId={runtimeId} storedSessionId={storedSessionId} view={view} />
@@ -761,11 +747,38 @@ export function startTileBackendIdentityGuard(activeConnection = () => $connecti
  *  per keystroke would re-render the strip, and holding the draft's text here
  *  would let the registered name already match the row that lands on send —
  *  skipping the re-register that hands the tab back to this string. */
-function tileTitle(storedSessionId: string): string {
+export function tileTitle(storedSessionId: string): string {
   const stored = tileStoredRow(storedSessionId)
   const explicit = $sessionTiles.get().find(tile => tile.storedSessionId === storedSessionId)?.workspaceTabTitle
 
-  return stored ? sessionTitle(stored) : explicit || NEW_SESSION_TITLE
+  if (!stored) {
+    if (explicit) {
+      return explicit
+    }
+
+    return $portalShell.get() ? runtimeTranslations().sidebar.row.untitledPlaceholder : NEW_SESSION_TITLE
+  }
+
+  // An unsent draft's stub (or a listed row whose first send has not named it)
+  // has no conversation title yet. The redesign names that state in its own,
+  // localized wording; classic keeps main's "Untitled session" fallback.
+  if ($portalShell.get() && !stored.title?.trim() && !stored.preview?.trim()) {
+    return runtimeTranslations().sidebar.row.untitledPlaceholder
+  }
+
+  return sessionTitle(stored)
+}
+
+/** Whether a tile's stored row is still waiting for the first send to name it.
+ *  An unlisted row is NOT automatically a draft: `$unlistedSessionOwnerRows`
+ *  also parks hidden Bot Chat transcripts for owner lookups, and their real
+ *  title must reach the tab. */
+export function tileAwaitsTitle(stored: SessionInfo | undefined): boolean {
+  if (!stored) {
+    return true
+  }
+
+  return !stored.title?.trim() && !stored.preview?.trim()
 }
 
 /** The tile's workspace scope — the same fields `workspaceOwnerTitle` reads,
@@ -793,9 +806,12 @@ function tileDragPayload(storedSessionId: string): SessionDragPayload {
   const stored = tileStoredRow(storedSessionId)
   const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
 
-  const title = stored
-    ? sessionTitle(stored)
-    : tile?.workspaceTabTitle || draftTitleFor(storedSessionId) || NEW_SESSION_TITLE
+  const title =
+    stored && !tileAwaitsTitle(stored)
+      ? sessionTitle(stored)
+      : tile?.workspaceTabTitle ||
+        draftTitleFor(storedSessionId) ||
+        ($portalShell.get() ? runtimeTranslations().sidebar.row.untitledPlaceholder : NEW_SESSION_TITLE)
 
   return { id: storedSessionId, profile: stored?.profile ?? '', title: workspaceOwnerTitle(title, tile) }
 }
@@ -1073,7 +1089,19 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   // and without it the tab stays stuck on its "New session" placeholder.
   // (The tab's status dot subscribes to color/state itself, so it needs no
   // `also` entry.)
-  also: [$sessions, $cronSessions, $messagingSessions, $projectTree, $workspaceOwnerLabels],
+  also: [
+    $sessions,
+    $cronSessions,
+    $messagingSessions,
+    // A draft stub leaving this atom is the first-send promotion: the tab must
+    // re-sync from its localized placeholder to the now-listed chat's title.
+    $unlistedSessionOwnerRows,
+    // A shell switch changes the localized draft placeholder and the draft
+    // presentation rule, so the strip re-registers its tab labels.
+    $portalShell,
+    $projectTree,
+    $workspaceOwnerLabels
+  ],
   key: t => t.storedSessionId,
   prefix: 'session-tile',
   dir: t => t.dir,
@@ -1083,12 +1111,27 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   title: tileCaption,
   // Classic keeps the status dot; Portal chat tabs carry no icon/dot (Figma 00 · Global).
   tabLead: storedSessionId => <SessionTileTabLead storedSessionId={storedSessionId} />,
-  // takes its name from the composer instead — live, without re-registering.
-  tabTitle: storedSessionId =>
-    tileStoredRow(storedSessionId) ||
-    $sessionTiles.get().some(tile => tile.storedSessionId === storedSessionId && tile.workspaceTabTitle) ? null : (
-      <SessionDraftTitle scope={storedSessionId} />
-    ),
+  // takes its name from the composer instead — live, without re-registering. An
+  // unsent draft's stub is not a real row: Portal names it locally until the first
+  // send lists the chat; classic keeps the registered placeholder exactly as before.
+  tabTitle: storedSessionId => {
+    const stored = tileStoredRow(storedSessionId)
+    const explicit = $sessionTiles.get().some(
+      tile => tile.storedSessionId === storedSessionId && tile.workspaceTabTitle
+    )
+    const awaitsTitle = tileAwaitsTitle(stored)
+
+    if (explicit || (stored && !awaitsTitle)) {
+      return null
+    }
+
+    // Classic only swapped in the live draft title when no row existed at all.
+    if (stored && !$portalShell.get()) {
+      return null
+    }
+
+    return <SessionDraftTitle scope={storedSessionId} />
+  },
   render: storedSessionId => <SessionTilePane storedSessionId={storedSessionId} />,
   tabWrap: (storedSessionId, tab) => <SessionTabMenu {...tileTabTarget(storedSessionId)}>{tab}</SessionTabMenu>,
   tabActions: storedSessionId => props => <SessionTabActionsMenu {...props} {...tileTabTarget(storedSessionId)} />,

@@ -41,7 +41,15 @@ export const zhHantOverrides = {
     labels: '標籤'
   },
   simplifiedAgents: simplifiedAgentsCopy['zh-hant'],
-  keybinds: { actions: { 'agents.new': '新增設定檔（設定檔頁面）', 'nav.back': '上一頁', 'nav.forward': '下一頁' } },
+  keybinds: {
+    actions: {
+      'agents.new': '新增設定檔（設定檔頁面）',
+      'nav.back': '上一頁',
+      'nav.forward': '下一頁',
+      'composer.voice': '開始 / 停止語音對話',
+      'composer.dictate': '開始 / 停止語音聽寫'
+    }
+  },
   gatewayGroupOpen: {
     opening: '正在開啟群組聊天…',
     lookupFailed: "無法在閘道上查找此群組，請重試。",
@@ -242,6 +250,12 @@ export const zhHantOverrides = {
     advanced: {
       label: '進階',
       description: '面向開發者。終端機、檔案、差異、狀態列和版面配置，按你的設定顯示。'
+    },
+    actions: {
+      switchToAdvanced: '切換到進階模式',
+      switchToSimple: '切換到簡潔模式',
+      currentlySimple: '目前為簡潔模式',
+      currentlyAdvanced: '目前為進階模式'
     }
   },
   zones: zhHantChrome.zones,
